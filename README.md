@@ -4,7 +4,6 @@ Generation-bound facility entitlements with explicit scope, quantity, priority, 
 revocation, transfer, and stale-authority fencing, backed by a crash-consistent
 single-writer ledger.
 
-* **DCCP position:** repository 47 of 72, Tranche 6 — Facility Policy, Tenancy, and Entitlement.
 * **Language / build:** C++20, CMake, no third-party runtime dependency.
 * **Public API namespace:** `entl`, headers under `resource_entitlement/`.
 * **Installed package:** `ResourceEntitlement`, imported target
