@@ -848,14 +848,32 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
   const bool any_artifact = slot_a.present || slot_b.present || fence_present || !recovery.segments.empty() ||
                             !recovery.snapshots.empty();
 
+  // A new store creates its first log segment, then writes its first manifest
+  // into slot A, and the fence follows. A process that dies between those steps
+  // leaves an empty first segment, with slot A absent or incomplete, and nothing
+  // else. No commit was ever made (a commit writes its record into a segment
+  // before it publishes a manifest), so this is a store whose creation was
+  // interrupted, not durable state that cannot be verified: the directory holds
+  // no store, and a writer that may create one completes the creation instead
+  // of the directory being refused for ever.
+  bool interrupted_creation = false;
+  if (!have_manifest && !slot_b.present && !fence_present && recovery.snapshots.empty() &&
+      recovery.segments.size() == 1u && recovery.segments.front() == 0u) {
+    const auto first_segment_bytes = file_size_bytes(segment_path(directory, 0));
+    interrupted_creation = first_segment_bytes.has_value() && first_segment_bytes.value() == 0u;
+  }
+
   if (!have_manifest) {
-    if (any_artifact) {
+    if (any_artifact && !interrupted_creation) {
       return Error(ErrorCode::kCorruptManifest,
                    "store directory holds durable artifacts but neither manifest slot is usable",
                    "slotA: " + slot_a.problem + "; slotB: " + slot_b.problem);
     }
     if (!writer_mode || !options.create_if_missing) {
       return Error(ErrorCode::kStoreNotFound, "no entitlement store exists at this directory");
+    }
+    if (interrupted_creation) {
+      (void)remove_file_if_exists(manifest_path(directory, 0));
     }
     recovery.fresh = true;
     return recovery;
@@ -1171,7 +1189,14 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
     if (!fence_present || fence_high_water < recovery.manifest.commit_seq) {
       FenceRecord record;
       record.high_water_seq = recovery.manifest.commit_seq;
-      const std::vector<std::uint8_t> bytes = record.encode();
+      std::vector<std::uint8_t> bytes = record.encode();
+      if (!fence_present) {
+        // A fence file that is recreated gets both of its slots, the second
+        // one empty, as the fence of a new store does. With the first slot
+        // alone the file had half its size, and every later open refused it
+        // unless a commit had written the second slot in between.
+        bytes.resize(kFenceFileSize, 0u);
+      }
       auto file = RandomAccessFile::open(fence_path(directory), true);
       if (!file.has_value()) {
         return file.error();

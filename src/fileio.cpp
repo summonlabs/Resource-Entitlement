@@ -264,13 +264,29 @@ Result<void> write_file_atomic(const std::filesystem::path& target, std::span<co
     (void)remove_file_if_exists(temporary);
     return failure;
   }
-  if (MoveFileExW(to_extended_path(temporary).c_str(), to_extended_path(target).c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+  // While a reader has the target open (an inspection, a backup, an antivirus
+  // or indexing scan) the replace fails until the reader closes it, so it is
+  // retried for a bounded time (about 2 s). A directory or a read-only file in
+  // the way is not transient and fails at once.
+  const std::wstring wide_target = to_extended_path(target);
+  for (int attempt = 0;; ++attempt) {
+    if (MoveFileExW(wide.c_str(), wide_target.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+      return {};
+    }
     const DWORD code = GetLastError();
-    (void)remove_file_if_exists(temporary);
-    return win32_error("publish temporary", target, code);
+    const DWORD attributes = GetFileAttributesW(wide_target.c_str());
+    const bool blocked = attributes != INVALID_FILE_ATTRIBUTES &&
+                         (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
+    const bool transient = (code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION ||
+                            code == ERROR_LOCK_VIOLATION) &&
+                           !blocked;
+    if (!transient || attempt >= 100) {
+      (void)remove_file_if_exists(temporary);
+      return win32_error("publish temporary", target, code);
+    }
+    Sleep(20);
   }
-  return {};
 #else
   const int descriptor = ::open(temporary.string().c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (descriptor < 0) {

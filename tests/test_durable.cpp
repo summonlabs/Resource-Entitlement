@@ -2,9 +2,13 @@
 // Copyright 2026 Summon Software Labs.
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "harness.hpp"
@@ -229,6 +233,113 @@ RE_TEST(durable, a_missing_fence_degrades_rollback_detection_but_still_opens) {
   RE_REQUIRE(reopened.has_value());
   RE_CHECK_EQ(reopened.value()->commit_seq().value(), std::uint64_t{2});
   RE_CHECK(std::filesystem::exists(holder.path() / "fence.bin"));
+}
+
+// A writer that finds the fence absent recreates it. The recreated file must be
+// one the next open accepts, whether or not a commit was made in between.
+RE_TEST(durable, a_recreated_fence_is_accepted_by_the_next_open) {
+  re_test::TempDirectory holder("fence-recreated");
+  {
+    auto opened = re_test::open_store_at(holder.path(), true);
+    RE_REQUIRE(opened.has_value());
+    entl::Store& store = *opened.value();
+    RE_REQUIRE_OK(store.update_authority(re_test::authority_request(
+        "recreated-authority", re_test::instant(1700000000), entl::Revision::from_value(1u), 1u)));
+    RE_REQUIRE_OK(store.grant(simple_grant("recreated-grant", re_test::instant(1700000001), 3u)));
+  }
+  std::error_code ec;
+  std::filesystem::remove(holder.path() / "fence.bin", ec);
+  RE_CHECK(!ec);
+  {
+    // This writer recreates the fence and makes no commit.
+    auto reopened = re_test::open_store_at(holder.path(), false);
+    RE_REQUIRE(reopened.has_value());
+    RE_CHECK(std::filesystem::exists(holder.path() / "fence.bin"));
+  }
+  auto inspection = entl::Store::inspect(holder.path());
+  RE_CHECK(inspection.has_value());
+  auto again = re_test::open_store_at(holder.path(), false);
+  RE_REQUIRE(again.has_value());
+  RE_CHECK_EQ(again.value()->commit_seq().value(), std::uint64_t{2});
+}
+
+// A new store creates its first log segment and then writes its first manifest.
+// A process that dies between the two leaves an empty segment, with the first
+// manifest slot absent or empty. Nothing was committed, so the next writer
+// completes the creation; the directory used to be refused for ever.
+RE_TEST(durable, a_store_whose_creation_was_interrupted_can_be_opened) {
+  for (const bool with_empty_slot : {false, true}) {
+    re_test::TempDirectory holder(with_empty_slot ? "creation-interrupted-slot" : "creation-interrupted");
+    {
+      std::ofstream segment(holder.path() / "log-00000000.bin", std::ios::binary);
+      RE_REQUIRE(static_cast<bool>(segment));
+    }
+    if (with_empty_slot) {
+      std::ofstream slot(holder.path() / "manifest.a", std::ios::binary);
+      RE_REQUIRE(static_cast<bool>(slot));
+    }
+    // Without leave to create a store there is none to open.
+    auto absent = re_test::open_store_at(holder.path(), false);
+    RE_REQUIRE(!absent.has_value());
+    RE_CHECK_EQ(absent.error().code(), ErrorCode::kStoreNotFound);
+    {
+      auto opened = re_test::open_store_at(holder.path(), true);
+      RE_REQUIRE(opened.has_value());
+      entl::Store& store = *opened.value();
+      RE_CHECK(store.commit_seq().is_zero());
+      RE_REQUIRE_OK(store.update_authority(re_test::authority_request(
+          "interrupted-authority", re_test::instant(1700000000), entl::Revision::from_value(1u), 1u)));
+      RE_REQUIRE_OK(store.grant(simple_grant("interrupted-grant", re_test::instant(1700000001), 3u)));
+    }
+    auto reopened = re_test::open_store_at(holder.path(), false);
+    RE_REQUIRE(reopened.has_value());
+    RE_CHECK_EQ(reopened.value()->commit_seq().value(), std::uint64_t{2});
+  }
+
+  // A segment that does hold bytes, with no manifest, is still refused.
+  re_test::TempDirectory damaged("log-without-manifest");
+  {
+    std::ofstream segment(damaged.path() / "log-00000000.bin", std::ios::binary);
+    segment << "0123456789abcdef";
+    RE_REQUIRE(static_cast<bool>(segment));
+  }
+  auto refused = re_test::open_store_at(damaged.path(), true);
+  RE_REQUIRE(!refused.has_value());
+  RE_CHECK_EQ(refused.error().code(), ErrorCode::kCorruptManifest);
+}
+
+// A compaction repeated at the same commit sequence replaces the snapshot the
+// first one wrote. A reader has that snapshot open for a moment (an inspection,
+// a backup, a scan) while it is replaced.
+RE_TEST(durable, a_repeated_compaction_waits_for_a_reader_of_the_snapshot) {
+  re_test::TempDirectory holder("snapshot-reader");
+  auto opened = re_test::open_store_at(holder.path(), true);
+  RE_REQUIRE(opened.has_value());
+  entl::Store& store = *opened.value();
+  RE_REQUIRE_OK(store.update_authority(re_test::authority_request(
+      "snapshot-authority", re_test::instant(1700000000), entl::Revision::from_value(1u), 1u)));
+  RE_REQUIRE_OK(store.grant(simple_grant("snapshot-grant", re_test::instant(1700000001), 3u)));
+  RE_REQUIRE_OK(store.compact());
+
+  std::filesystem::path snapshot;
+  for (const auto& entry : std::filesystem::directory_iterator(holder.path())) {
+    if (entry.path().filename().string().rfind("snapshot-", 0) == 0) {
+      snapshot = entry.path();
+    }
+  }
+  RE_REQUIRE(!snapshot.empty());
+
+  std::ifstream reader(snapshot, std::ios::binary);
+  const bool reader_open = static_cast<bool>(reader);
+  std::thread release([&reader] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    reader.close();
+  });
+  const auto repeated = store.compact();
+  release.join();
+  RE_CHECK(reader_open);
+  RE_CHECK(repeated.has_value());
+  RE_CHECK(std::filesystem::exists(snapshot));
 }
 
 RE_TEST(durable, read_only_open_performs_the_same_integrity_checks) {
