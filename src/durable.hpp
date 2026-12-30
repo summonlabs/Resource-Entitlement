@@ -172,6 +172,10 @@ struct LogRecordHeader {
   Sha256Digest record_digest{};
 };
 
+/// Whether the reader accepts the outcome and the records of \p entry: their
+/// number is bounded there.
+[[nodiscard]] bool is_recordable(const JournalEntry& entry);
+
 [[nodiscard]] std::vector<std::uint8_t> encode_log_record(const LogRecordHeader& header,
                                                           std::span<const std::uint8_t> payload);
 
@@ -228,6 +232,9 @@ struct DurableOpenResult {
   std::unique_ptr<class DurableStore> store;
   StateCore state;
   InspectionReport report;
+  /// Journal segments up to the active one, and their bytes.
+  std::size_t segment_count{0};
+  std::uint64_t log_bytes{0};
 };
 
 /// Owns the writer lock, the active journal segment, and the authoritative
@@ -260,6 +267,7 @@ public:
   [[nodiscard]] const std::filesystem::path& directory() const noexcept { return directory_; }
   [[nodiscard]] std::uint64_t bytes_written() const noexcept { return bytes_written_; }
   [[nodiscard]] std::size_t segment_count() const noexcept { return segment_count_; }
+  [[nodiscard]] std::uint64_t log_bytes() const noexcept { return log_bytes_; }
   [[nodiscard]] std::uint64_t fence_write_failures() const noexcept { return fence_write_failures_; }
 
 private:
@@ -277,11 +285,15 @@ private:
   std::uint64_t active_offset_{0};
   Sha256Digest head_record_digest_{};
   std::size_t segment_count_{0};
+  std::uint64_t log_bytes_{0};
   std::uint64_t bytes_written_{0};
   std::uint64_t fence_write_failures_{0};
   Sequence fence_high_water_{};
   int fence_slot_{0};
   bool read_only_{false};
+  /// A publication failed after its slot was touched: whether it took effect is
+  /// known only to the next open.
+  bool unsettled_{false};
 };
 
 }  // namespace entl::detail

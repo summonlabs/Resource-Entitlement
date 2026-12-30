@@ -65,17 +65,6 @@ void append_fault(std::vector<ErrorCode>& faults, ErrorCode code) {
   }
 }
 
-[[nodiscard]] std::string join_faults(const std::vector<ErrorCode>& faults) {
-  std::string out;
-  for (std::size_t i = 0; i < faults.size(); ++i) {
-    if (i > 0u) {
-      out.append(", ");
-    }
-    out.append(error_code_name(faults[i]));
-  }
-  return out;
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -156,6 +145,10 @@ struct Store::Impl {
     auto text_ok = validate_persistable_text(entry);
     if (!text_ok) {
       return text_ok.error();
+    }
+    if (!detail::is_recordable(entry)) {
+      return make_error(ErrorCode::kLimitExceeded, "the mutation touches more records than one commit can hold",
+                        std::to_string(entry.outcome.affected.size()));
     }
     for (const Entitlement& record : entry.post_images) {
       if (record.created_at > record.updated_at) {
@@ -279,7 +272,11 @@ struct Store::Impl {
 
   // --- validation helpers -------------------------------------------------
 
-  [[nodiscard]] Result<void> require_instant(const Timestamp& now) const {
+  [[nodiscard]] Result<void> require_request(const RequestId& request_id, const Timestamp& now) const {
+    if (request_id.is_zero()) {
+      return make_error(ErrorCode::kMissingField,
+                        "the zero request identity means 'not supplied'; supply an explicit request identity");
+    }
     if (now.is_zero()) {
       return make_error(ErrorCode::kInvalidTimestamp,
                         "the zero instant means 'not supplied'; supply an explicit decision instant");
@@ -355,7 +352,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -377,6 +374,19 @@ struct Store::Impl {
                             " actual=" + std::to_string(state.authority.revision.value()));
     }
 
+    // Going back to an older generation would make the grants live again that
+    // the newer one fenced. With an epoch advance they stay fenced.
+    const auto goes_back = [](const auto& reported, const auto& current) {
+      return reported.has_value() && reported.value() < current;
+    };
+    if (!request.advance_epoch &&
+        (goes_back(request.facility_capacity_generation, state.authority.facility_capacity_generation) ||
+         goes_back(request.facility_policy_revision, state.authority.facility_policy_revision) ||
+         goes_back(request.resource_envelope_revision, state.authority.resource_envelope_revision) ||
+         goes_back(request.service_class_revision, state.authority.service_class_revision))) {
+      return make_error(ErrorCode::kConflict,
+                        "the publication is older than the current snapshot; going back requires an epoch advance");
+    }
     detail::StateCore next = state;
     auto revision = next_revision(next.authority.revision);
     if (!revision) {
@@ -423,10 +433,10 @@ struct Store::Impl {
                          std::to_string(next.authority.revision.value()) + " and control epoch " +
                          std::to_string(next.authority.control_epoch.value()));
     outcome.primary_revision = next.authority.revision;
+    std::string published = "revision=" + std::to_string(next.authority.revision.value()) +
+                            " epoch=" + std::to_string(next.authority.control_epoch.value());
     return commit_entry(static_cast<std::uint8_t>(detail::JournalKind::kAuthorityUpdate), outcome,
-                        std::move(next), {}, true, EventKind::kAuthorityPublished,
-                        "revision=" + std::to_string(state.authority.revision.value()) +
-                            " epoch=" + std::to_string(state.authority.control_epoch.value()));
+                        std::move(next), {}, true, EventKind::kAuthorityPublished, std::move(published));
   }
 
   // --- grant --------------------------------------------------------------
@@ -456,7 +466,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -497,10 +507,6 @@ struct Store::Impl {
       return make_error(ErrorCode::kInvalidFenceMask,
                         "fence mask must be a known bit set and must include the control-epoch bit");
     }
-    if (options.require_admission_evidence && request.admission_decision_digest.is_zero()) {
-      return make_error(ErrorCode::kMissingAdmissionEvidence,
-                        "grant requires the admission decision digest that justifies it");
-    }
     auto actor = require_actor(request.actor, "actor");
     if (!actor) {
       return actor.error();
@@ -513,6 +519,10 @@ struct Store::Impl {
       return conflict;
     }
 
+    if (options.require_admission_evidence && request.admission_decision_digest.is_zero()) {
+      return make_error(ErrorCode::kMissingAdmissionEvidence,
+                        "grant requires the admission decision digest that justifies it");
+    }
     detail::StateCore next = state;
     auto ordinal = next_mint(next.mint_ordinal);
     if (!ordinal) {
@@ -594,7 +604,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -663,7 +673,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -734,7 +744,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -793,16 +803,25 @@ struct Store::Impl {
     affected.push_back(root_record.id);
 
     if (request.cascade_delegated_children) {
-      std::vector<EntitlementId> frontier{root_record.id};
-      for (std::size_t cursor = 0; cursor < frontier.size(); ++cursor) {
-        const EntitlementId parent = frontier[cursor];
+      // Authority handed on from this record reaches its holders through
+      // delegation. A record that ended on the way (reissued, merged, expired)
+      // does not end what was derived from it: the walk goes on through it, to
+      // the successor that carries its authority and to its own delegates.
+      std::vector<EntitlementId> reached{root_record.id};
+      const auto is_reached = [&reached](const EntitlementId& id) {
+        return std::find(reached.begin(), reached.end(), id) != reached.end();
+      };
+      bool grew = true;
+      while (grew) {
+        grew = false;
         for (const Entitlement& candidate : state.entitlements) {
-          if (candidate.relation != LineageRelation::kDelegatedFrom) {
+          if (candidate.relation == LineageRelation::kRoot || candidate.relation == LineageRelation::kSplitFrom ||
+              !std::all_of(candidate.sources.begin(), candidate.sources.end(), is_reached) ||
+              is_reached(candidate.id)) {
             continue;
           }
-          if (candidate.sources.size() != 1u || !(candidate.sources.front() == parent)) {
-            continue;
-          }
+          reached.push_back(candidate.id);
+          grew = true;
           if (is_terminal_state(candidate.state)) {
             continue;
           }
@@ -821,11 +840,9 @@ struct Store::Impl {
           next.insert_or_replace(child);
           post_images.push_back(child);
           affected.push_back(child.id);
-          frontier.push_back(child.id);
         }
       }
     }
-
     MutationOutcome outcome = make_outcome(
         request.request_id, request_digest, request.now,
         "entitlement revoked" + std::string(request.cascade_delegated_children ? " with delegated cascade" : ""));
@@ -848,7 +865,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -930,7 +947,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -1118,7 +1135,10 @@ struct Store::Impl {
     const EventKind event_kind = (request.mode == TransferMode::kMove)     ? EventKind::kMoved
                                  : (request.mode == TransferMode::kSplit)  ? EventKind::kSplit
                                                                           : EventKind::kDelegated;
-    return commit_entry(static_cast<std::uint8_t>(detail::JournalKind::kMove),
+    const detail::JournalKind journal_kind = (request.mode == TransferMode::kMove)    ? detail::JournalKind::kMove
+                                             : (request.mode == TransferMode::kSplit) ? detail::JournalKind::kSplit
+                                                                                      : detail::JournalKind::kDelegate;
+    return commit_entry(static_cast<std::uint8_t>(journal_kind),
                         outcome, std::move(next), std::move(post_images), false, event_kind, detail);
   }
 
@@ -1137,7 +1157,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -1322,7 +1342,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -1447,7 +1467,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -1526,7 +1546,7 @@ struct Store::Impl {
     digest_writer.text(request.note);
     const Sha256Digest request_digest = digest_writer.digest();
 
-    auto validated = require_instant(request.now);
+    auto validated = require_request(request.request_id, request.now);
     if (!validated) {
       return validated.error();
     }
@@ -1560,11 +1580,13 @@ struct Store::Impl {
     if (!remaining.has_value()) {
       return make_error(ErrorCode::kArithmeticOverflow, "release would overflow the remaining quantity");
     }
-    if (remaining.value().units() > current.granted.units()) {
+    // What was delegated out is held by the delegates; it cannot come back here.
+    const auto drawable = Quantity::checked_sub(current.granted, current.delegated_out);
+    if (!drawable.has_value() || remaining.value().units() > drawable->units()) {
       return make_error(ErrorCode::kLimitExceeded,
                         "release would return more authority than was ever granted",
-                        "granted=" + current.granted.to_string() +
-                            " resulting=" + remaining.value().to_string());
+                        "granted=" + current.granted.to_string() + " delegated=" +
+                            current.delegated_out.to_string() + " resulting=" + remaining.value().to_string());
     }
 
     detail::StateCore next = state;
@@ -1600,18 +1622,22 @@ struct Store::Impl {
   [[nodiscard]] VerificationDecision decide(const EntitlementId& id, const Timestamp& now,
                                             const std::optional<ExpectedContext>& expected,
                                             const std::optional<Quantity>& requested,
-                                            const Sha256Digest& token_digest) const {
+                                            const EntitlementToken* token) const {
     VerificationDecision decision;
     decision.id = id;
+    decision.requested = requested;
     decision.decision_time = now;
     decision.observed_commit_seq = state.commit_seq;
     decision.control_epoch = state.authority.control_epoch;
-    decision.token_digest = token_digest;
+    if (token != nullptr) {
+      decision.token_digest = token->token_digest();
+    }
     const Entitlement* record = state.find(id);
     if (record == nullptr) {
       decision.authorized = false;
       decision.primary = ErrorCode::kUnknownEntitlement;
-      decision.explanation = "no entitlement with that identity exists in the ledger";
+      decision.explanation = token == nullptr ? "no entitlement with that identity exists in the ledger"
+                                              : "the token names an entitlement that does not exist in the ledger";
       return decision;
     }
     decision.revision = record->revision;
@@ -1620,10 +1646,31 @@ struct Store::Impl {
 
     std::vector<ErrorCode> faults;
     const LivenessView live = evaluate_liveness(*record, state.authority, now);
+    // The order the README fixes: fencing, then the expected context, then the
+    // lifecycle, the window and the quantity.
+    const auto is_stale = [](ErrorCode fault) {
+      return fault == ErrorCode::kStaleEpoch || fault == ErrorCode::kStaleBinding;
+    };
     for (const ErrorCode fault : live.faults) {
-      append_fault(faults, fault);
+      if (is_stale(fault)) {
+        append_fault(faults, fault);
+      }
     }
     decision.stale = live.stale;
+    std::string token_mismatch;
+    if (token != nullptr) {
+      if (!(record->revision == token->record().revision)) {
+        token_mismatch = "the token describes revision " + std::to_string(token->record().revision.value()) +
+                         " but the ledger holds revision " + std::to_string(record->revision.value());
+      } else if (EntitlementToken::issue(*record).token_digest() != decision.token_digest) {
+        token_mismatch = "the token describes other contents than the ledger holds at revision " +
+                         std::to_string(record->revision.value());
+      }
+      if (!token_mismatch.empty()) {
+        append_fault(faults, ErrorCode::kStaleBinding);
+        decision.stale = true;
+      }
+    }
     if (expected.has_value()) {
       if (!(record->holder == expected->holder)) {
         append_fault(faults, ErrorCode::kTenantMismatch);
@@ -1641,12 +1688,17 @@ struct Store::Impl {
         append_fault(faults, ErrorCode::kUnitMismatch);
       }
     }
-    if (requested.has_value()) {
-      if (requested->unit() != record->unit) {
-        append_fault(faults, ErrorCode::kUnitMismatch);
-      } else if (requested->units() > record->remaining.units()) {
-        append_fault(faults, ErrorCode::kQuantityExceeded);
+    if (requested.has_value() && requested->unit() != record->unit) {
+      append_fault(faults, ErrorCode::kUnitMismatch);
+    }
+    for (const ErrorCode fault : live.faults) {
+      if (!is_stale(fault)) {
+        append_fault(faults, fault);
       }
+    }
+    if (requested.has_value() && requested->unit() == record->unit &&
+        requested->units() > record->remaining.units()) {
+      append_fault(faults, ErrorCode::kQuantityExceeded);
     }
 
     if (faults.empty()) {
@@ -1663,6 +1715,10 @@ struct Store::Impl {
       decision.secondary_faults.push_back(faults[i]);
       explanation.append("; also ");
       explanation.append(error_code_name(faults[i]));
+    }
+    if (!token_mismatch.empty()) {
+      explanation.append("; ");
+      explanation.append(token_mismatch);
     }
     if (requested.has_value()) {
       explanation.append(" [requested=");
@@ -1720,27 +1776,31 @@ struct Store::Impl {
     return result;
   }
 
-  void refresh_derived_stats() {
-    stats.commit_seq = state.commit_seq;
-    stats.authority_revision = state.authority.revision;
-    stats.control_epoch = state.authority.control_epoch;
-    stats.mint_ordinal = state.mint_ordinal;
-    stats.entitlement_count = state.entitlements.size();
-    stats.idempotency_entries = state.idempotency.size();
-    std::size_t terminal = 0;
-    std::size_t live = 0;
+  /// Readers share the lock, so the counters are put together in a copy.
+  [[nodiscard]] StoreStats current_stats() const {
+    StoreStats current = stats;
+    current.commit_seq = state.commit_seq;
+    current.authority_revision = state.authority.revision;
+    current.control_epoch = state.authority.control_epoch;
+    current.mint_ordinal = state.mint_ordinal;
+    current.entitlement_count = state.entitlements.size();
+    current.idempotency_entries = state.idempotency.size();
+    current.live_count = 0;
+    current.terminal_count = 0;
     for (const Entitlement& record : state.entitlements) {
       if (is_terminal_state(record.state)) {
-        ++terminal;
-      }
-      if (!record.remaining.is_zero() && !is_terminal_state(record.state)) {
-        ++live;
+        current.terminal_count += 1u;
+      } else if (record.state == EntitlementState::kActive && !record.remaining.is_zero() &&
+                 !evaluate_fence(record.binding, state.authority, record.fence).stale) {
+        current.live_count += 1u;
       }
     }
-    stats.terminal_count = terminal;
-    stats.live_count = live;
+    current.log_segment_count = durable != nullptr ? durable->segment_count() : log_segment_count;
+    current.log_bytes = durable != nullptr ? durable->log_bytes() : open_log_bytes;
+    current.bytes_written = durable != nullptr ? durable->bytes_written() : 0u;
+    current.fence_write_failures = durable != nullptr ? durable->fence_write_failures() : 0u;
+    return current;
   }
-
   [[nodiscard]] Result<void> fence_on_open() {
     bool any = false;
     for (const Entitlement& record : state.entitlements) {
@@ -1779,10 +1839,10 @@ struct Store::Impl {
     outcome.message = "control epoch advanced from " + std::to_string(previous_epoch.value()) + " to " +
                       std::to_string(next.authority.control_epoch.value()) +
                       " while opening; all authority granted under the previous epoch is fenced";
+    std::string fenced = "epoch=" + std::to_string(previous_epoch.value()) + "->" +
+                         std::to_string(next.authority.control_epoch.value());
     auto committed = commit_entry(static_cast<std::uint8_t>(detail::JournalKind::kFenceOnOpen), outcome,
-                                  std::move(next), {}, true, EventKind::kFencedOnOpen,
-                                  "epoch=" + std::to_string(previous_epoch.value()) + "->" +
-                                      std::to_string(state.authority.control_epoch.value()));
+                                  std::move(next), {}, true, EventKind::kFencedOnOpen, std::move(fenced));
     if (!committed) {
       return committed.error();
     }
@@ -1837,6 +1897,8 @@ Result<std::unique_ptr<Store>> Store::open(const StoreOpenOptions& options) {
     impl->state = std::move(loaded.value().state);
     impl->open_report = loaded.value().report;
     impl->open_message = loaded.value().report.message;
+    impl->log_segment_count = loaded.value().segment_count;
+    impl->open_log_bytes = loaded.value().log_bytes;
   } else {
     auto loaded = detail::DurableStore::open(options);
     if (!loaded) {
@@ -1846,19 +1908,6 @@ Result<std::unique_ptr<Store>> Store::open(const StoreOpenOptions& options) {
     impl->open_report = loaded.value().report;
     impl->open_message = loaded.value().report.message;
     impl->durable = std::move(loaded.value().store);
-    auto entries = detail::list_directory(options.directory);
-    if (entries.has_value()) {
-      for (const std::filesystem::path& entry : entries.value()) {
-        std::uint32_t index = 0;
-        if (detail::parse_segment_name(entry.filename().string(), index)) {
-          impl->log_segment_count += 1u;
-          const auto size = detail::file_size_bytes(options.directory / entry.filename());
-          if (size.has_value()) {
-            impl->open_log_bytes += size.value();
-          }
-        }
-      }
-    }
     if (options.fence_live_authority_on_open) {
       auto fenced = impl->fence_on_open();
       if (!fenced) {
@@ -1867,13 +1916,9 @@ Result<std::unique_ptr<Store>> Store::open(const StoreOpenOptions& options) {
     }
   }
 
-  impl->refresh_derived_stats();
-  impl->stats.commit_seq = impl->state.commit_seq;
-  impl->stats.log_segment_count = impl->durable != nullptr ? impl->durable->segment_count()
-                                                           : impl->log_segment_count;
-  impl->stats.log_bytes = impl->open_log_bytes;
-  impl->stats.bytes_written = impl->durable != nullptr ? impl->durable->bytes_written() : 0u;
-  impl->stats.fence_write_failures = impl->durable != nullptr ? impl->durable->fence_write_failures() : 0u;
+  std::vector<Event> fencing;
+  fencing.swap(impl->pending_events);
+  impl->emit(fencing);
 
   Event opened;
   opened.kind = EventKind::kStoreOpened;
@@ -1903,15 +1948,7 @@ Sequence Store::commit_seq() const {
 
 StoreStats Store::stats() const {
   std::shared_lock<std::shared_mutex> guard(impl_->mutex);
-  impl_->refresh_derived_stats();
-  StoreStats copy = impl_->stats;
-  copy.log_segment_count = impl_->durable != nullptr ? impl_->durable->segment_count()
-                                                     : impl_->log_segment_count;
-  copy.log_bytes = impl_->open_log_bytes +
-                   (impl_->durable != nullptr ? impl_->durable->bytes_written() : 0u);
-  copy.bytes_written = impl_->durable != nullptr ? impl_->durable->bytes_written() : 0u;
-  copy.fence_write_failures = impl_->durable != nullptr ? impl_->durable->fence_write_failures() : 0u;
-  return copy;
+  return impl_->current_stats();
 }
 Result<MutationOutcome> Store::update_authority(const AuthorityUpdateRequest& request) {
   return impl_->mutate([this, &request] { return impl_->apply_authority_update(request); });
@@ -1968,6 +2005,9 @@ Result<Entitlement> Store::get(const EntitlementId& id) const {
 }
 
 Result<std::vector<Entitlement>> Store::list(const ListFilter& filter) const {
+  if (filter.live_only && filter.now.is_zero()) {
+    return Error(ErrorCode::kInvalidTimestamp, "listing live authority requires an explicit decision instant");
+  }
   std::shared_lock<std::shared_mutex> guard(impl_->mutex);
   const std::size_t limit = filter.limit == 0u ? kDefaultListLimit : std::min(filter.limit, kMaxListLimit);
   std::vector<Entitlement> out;
@@ -2105,7 +2145,7 @@ Result<VerificationDecision> Store::verify(const VerifyRequest& request) const {
     return Error(ErrorCode::kInvalidTimestamp,
                  "verification requires an explicit decision instant; the zero instant is not accepted");
   }
-  return impl_->decide(request.id, request.now, request.expected, request.requested, Sha256Digest{});
+  return impl_->decide(request.id, request.now, request.expected, request.requested, nullptr);
 }
 
 Result<VerificationDecision> Store::verify_token(const VerifyTokenRequest& request) const {
@@ -2118,39 +2158,7 @@ Result<VerificationDecision> Store::verify_token(const VerifyTokenRequest& reque
     return Error(ErrorCode::kInvalidTimestamp,
                  "verification requires an explicit decision instant; the zero instant is not accepted");
   }
-  const EntitlementToken& token = decoded.value();
-  const EntitlementId id = token.id();
-  const Sha256Digest token_digest = token.token_digest();
-  const Entitlement* stored = impl_->state.find(id);
-  if (stored == nullptr) {
-    VerificationDecision decision;
-    decision.id = id;
-    decision.decision_time = request.now;
-    decision.observed_commit_seq = impl_->state.commit_seq;
-    decision.control_epoch = impl_->state.authority.control_epoch;
-    decision.token_digest = token_digest;
-    decision.primary = ErrorCode::kUnknownEntitlement;
-    decision.explanation = "the token names an entitlement that does not exist in the ledger";
-    return decision;
-  }
-  if (!(stored->revision == token.record().revision)) {
-    VerificationDecision decision;
-    decision.id = id;
-    decision.decision_time = request.now;
-    decision.observed_commit_seq = impl_->state.commit_seq;
-    decision.control_epoch = impl_->state.authority.control_epoch;
-    decision.token_digest = token_digest;
-    decision.revision = stored->revision;
-    decision.remaining = stored->remaining;
-    decision.binding_digest = stored->binding.binding_digest();
-    decision.stale = true;
-    decision.primary = ErrorCode::kStaleBinding;
-    decision.explanation = "the token describes revision " +
-                           std::to_string(token.record().revision.value()) +
-                           " but the ledger holds revision " + std::to_string(stored->revision.value());
-    return decision;
-  }
-  return impl_->decide(id, request.now, request.expected, request.requested, token_digest);
+  return impl_->decide(decoded.value().id(), request.now, request.expected, request.requested, &decoded.value());
 }
 
 Result<EntitlementToken> Store::issue_token(const EntitlementId& id) const {
@@ -2206,8 +2214,7 @@ Result<InspectionReport> Store::inspect(const std::filesystem::path& directory) 
   }
   InspectionReport report = loaded.value().report;
   report.opened = true;
-  auto lock = detail::WriterLock::acquire(detail::lock_path(directory));
-  report.writer_lock_free = lock.has_value();
+  report.writer_lock_free = detail::WriterLock::is_free(detail::lock_path(directory));
   return report;
 }
 

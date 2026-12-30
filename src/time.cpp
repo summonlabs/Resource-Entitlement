@@ -113,7 +113,7 @@ std::optional<Timestamp> Timestamp::parse(std::string_view text) noexcept {
     }
   }
   if (all_digits) {
-    if (text.size() > 19u) {
+    if (text.size() > 19u || (text.size() == 19u && text > "9223372036854775807")) {
       return std::nullopt;
     }
     std::int64_t value = 0;
@@ -185,7 +185,9 @@ std::optional<Timestamp> Timestamp::parse(std::string_view text) noexcept {
 
   const std::int64_t days = days_from_civil(year, static_cast<int>(month), static_cast<int>(day));
   const std::int64_t total_seconds = (days * kSecondsPerDay) + (hour * 3600) + (minute * 60) + second;
-  if (total_seconds < 0 || total_seconds > (kMaxUnixNanos / kNanosPerSecond)) {
+  constexpr std::int64_t kLastSecond = kMaxUnixNanos / kNanosPerSecond;
+  if (total_seconds < 0 || total_seconds > kLastSecond ||
+      (total_seconds == kLastSecond && fraction > kMaxUnixNanos % kNanosPerSecond)) {
     return std::nullopt;
   }
   return from_unix_nanos((total_seconds * kNanosPerSecond) + fraction);
@@ -227,7 +229,7 @@ std::optional<Timestamp> Timestamp::checked_add_nanos(std::int64_t delta) const 
   if (delta > 0 && nanos_ > (kMaxUnixNanos - delta)) {
     return std::nullopt;
   }
-  if (delta < 0 && nanos_ < -delta) {
+  if (delta < 0 && nanos_ + delta < 0) {
     return std::nullopt;
   }
   return from_unix_nanos(nanos_ + delta);

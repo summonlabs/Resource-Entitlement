@@ -4,19 +4,32 @@
 #include <exception>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "commands.hpp"
 #include "kv.hpp"
 #include "resource_entitlement/error.hpp"
 
-int main(int argc, char** argv) {
+namespace {
+
+int run(const std::vector<std::string>& arguments) {
   try {
-    if (argc < 2) {
+    if (arguments.empty()) {
       entl::cli::print_usage();
       return entl::cli::kExitUsage;
     }
-    const std::string command = argv[1];
+    const std::string& command = arguments.front();
     if (command == "--help" || command == "-h" || command == "help") {
       entl::cli::print_usage();
       return entl::cli::kExitOk;
@@ -29,12 +42,7 @@ int main(int argc, char** argv) {
       return entl::cli::report_error(
           entl::Error(entl::ErrorCode::kMalformedInput, "unknown command", command));
     }
-    std::vector<std::string> rest;
-    rest.reserve(static_cast<std::size_t>(argc >= 2 ? argc - 2 : 0));
-    for (int index = 2; index < argc; ++index) {
-      rest.emplace_back(argv[index]);
-    }
-    auto args = entl::cli::Args::parse(std::move(rest));
+    auto args = entl::cli::Args::parse(std::vector<std::string>(arguments.begin() + 1, arguments.end()));
     if (!args.has_value()) {
       return entl::cli::report_error(args.error());
     }
@@ -47,3 +55,33 @@ int main(int argc, char** argv) {
         entl::Error(entl::ErrorCode::kInternalError, "unhandled non-standard exception"));
   }
 }
+
+/// Ends the tool. An answer that did not reach its reader is an error.
+int finish(int code) {
+  std::cout.flush();
+  if (!std::cout) {
+    std::cerr << "entl: the answer could not be written\n";
+    return entl::cli::kExitDurability;
+  }
+  return code;
+}
+
+}  // namespace
+
+#if defined(_WIN32)
+int wmain(int argc, wchar_t** argv) {
+  std::vector<std::string> arguments;
+  for (int index = 1; index < argc; ++index) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, argv[index], -1, nullptr, 0, nullptr, nullptr);
+    std::string argument(size > 0 ? static_cast<std::size_t>(size) : 1u, '\0');
+    (void)WideCharToMultiByte(CP_UTF8, 0, argv[index], -1, argument.data(), size, nullptr, nullptr);
+    argument.pop_back();
+    arguments.push_back(std::move(argument));
+  }
+  return finish(run(arguments));
+}
+#else
+int main(int argc, char** argv) {
+  return finish(run(std::vector<std::string>(argv + (argc > 0 ? 1 : 0), argv + argc)));
+}
+#endif

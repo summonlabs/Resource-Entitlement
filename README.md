@@ -134,6 +134,10 @@ is a normal commit: it advances the snapshot revision, changes exactly the field
 supplied, optionally advances the control epoch, and is fenced by the same durable machinery as
 any other mutation.
 
+A generation or revision that is older than the current one is refused with `conflict`, because it
+would make grants live again that a newer one fenced. A publication may go back only together with
+an epoch advance, which keeps those grants fenced.
+
 ### What a grant binds to
 
 Every entitlement carries an `AuthorityBinding`:
@@ -206,7 +210,9 @@ intended order of operations is: create the store, publish authority, then grant
 * **suspended** — confers nothing; `resume` restores it if the window has not passed.
 * **revoked** — terminal. Revocation may cascade to *delegated* descendants (which derived
   their authority from the revoked record); *split* descendants are independent and are not
-  cascaded. Cascading is explicit and can be disabled per request.
+  cascaded. Cascading is explicit and can be disabled per request. It follows the delegated
+  authority through delegates that already ended: into the successor of a reissued delegate, a
+  merge of delegates only, and the delegates of a delegate.
 * **expired** — terminal, recorded by an explicit sweep. Expiry does **not** require the sweep:
   verification derives expiry from the decision instant, so a record past `expires_at`
   refuses with `expired` even if nothing has swept it.
@@ -272,8 +278,8 @@ rejected with `invalid_timestamp` rather than being treated as 1970-01-01.
 `entl token` and `Store::issue_token` produce a canonical, self-describing encoding of one
 record. A token is **not** a bearer credential: it is unsigned, carries no secret, and confers
 no authority. `verify-token` re-reads the ledger and additionally requires that the ledger
-still holds the exact revision the token describes; a token whose revision has moved on refuses
-with `stale_binding`.
+still holds the exact revision the token describes; a token whose revision has moved on, or whose
+contents differ from the ledger's at that revision, refuses with `stale_binding`.
 
 ## Persistence and recovery
 
@@ -497,7 +503,10 @@ note=quarterly allocation
 
 When `--request-id` is omitted, the request identity is derived deterministically from the
 request document, so an identical document is a replay of the earlier request rather than a
-second grant.
+second grant. The other mutating commands derive it from their options. A retry that omits
+`--now` is evaluated at the instant the first attempt was recorded with.
+
+With `--require-admission-evidence false` a grant may carry the all-zero `admission-digest`.
 
 ### End-to-end example
 
@@ -605,10 +614,12 @@ behaviour*. Nothing here is projected or estimated.
 | Release, `/W4 /WX /permissive-` | MSVC 19.44.35222.0 (VS 2022 Build Tools 17.14.25) | clean, zero warnings |
 | Debug, `/W4 /WX /permissive-` | MSVC 19.44.35222.0 | clean, zero warnings |
 | Debug + `/fsanitize=address` | MSVC 19.44.35222.0 | clean, zero warnings |
+| Release, `-Wall -Wextra -Wpedantic -Werror` and more | MinGW-w64 GCC 14.2 | clean, zero warnings |
+| Release, `-Wall -Wextra -Wpedantic -Werror` and more | Clang 19.1 (MinGW-w64) | clean, zero warnings |
 
 ### Tests
 
-`ctest` reports **14/14 suites passed** in Release, **14/14** in Debug, and **14/14** under
+`ctest` reports **17/17 suites passed** in Release, **17/17** in Debug, and **17/17** under
 AddressSanitizer, with no timeouts and no skipped cases. The suites are:
 
 | Suite | Obligation |
@@ -627,6 +638,9 @@ AddressSanitizer, with no timeouts and no skipped cases. The suites are:
 | `test_property` | five seeded randomized state machines (300–400 actions each) checking invariants after every action and a byte-exact restart at the end |
 | `test_adversarial` | hostile free text, hostile identifiers, absurd quantities, paths beyond the legacy limit, reserved device names, a file where a directory is expected, impossible enum values, non-canonical token payloads |
 | `test_cli` | every command end to end as a real child process, including usage errors, refusals, and exit codes |
+| `test_contract_authority` | delegated authority after a release, a reissue and a merge, refusal precedence, tokens, generations that go back, events, counters |
+| `test_contract_store` | interrupted publications, segments and fences, a reader beside a writer, newer formats, foreign files, relative paths, the statistics |
+| `test_contract_tool` | retries, file names and text in any script, waived evidence, long tokens, answers that cannot be written |
 
 Seeds for the randomized suite are printed by the harness and fixed in the source
 (`1`, `2`, `3`, `20260214`, `99991`), so any failure is reproducible from the log alone.
@@ -768,7 +782,7 @@ Interpretation, stated plainly:
 The following is stated explicitly so that nothing here is over-claimed.
 
 * **One platform was validated.** Everything above was produced on 64-bit Windows 11 with MSVC
-  19.44.35222.0 and CMake 4.3.2. The POSIX code paths (flock, `fdatasync`, directory fsync,
+  19.44.35222.0, MinGW-w64 GCC 14.2, Clang 19.1 and CMake 4.3.2. The POSIX code paths (flock, `fdatasync`, directory fsync,
   `posix_spawn`) are implemented and compile-gated but were **not** built or executed on this
   host.
 * **No cross-machine, network-filesystem, or clustered-filesystem validation was performed.**

@@ -5,6 +5,7 @@
 
 #include "resource_entitlement/version.hpp"
 
+#include <optional>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -88,6 +89,9 @@ void apply_entry(StateCore& state, const JournalEntry& entry) {
 struct SlotRead {
   bool present{false};
   bool valid{false};
+  /// Set when the slot could not be read, or was written by a newer format.
+  /// Neither says that the slot is unusable, so the other one is no substitute.
+  std::optional<Error> undecided{};
   Manifest manifest{};
   std::string problem{};
 };
@@ -102,6 +106,7 @@ struct SlotRead {
   auto size = file_size_bytes(path);
   if (!size.has_value()) {
     result.problem = "unreadable";
+    result.undecided = size.error();
     return result;
   }
   if (size.value() != kManifestFileSize) {
@@ -111,23 +116,20 @@ struct SlotRead {
   auto bytes = read_file(path, kManifestFileSize);
   if (!bytes.has_value()) {
     result.problem = "unreadable";
+    result.undecided = bytes.error();
     return result;
   }
   auto decoded = Manifest::decode(std::span<const std::uint8_t>(bytes.value().data(), bytes.value().size()));
   if (!decoded.has_value()) {
     result.problem = decoded.error().message();
+    if (decoded.error().code() == ErrorCode::kUnsupportedFormat) {
+      result.undecided = decoded.error();
+    }
     return result;
   }
   result.manifest = decoded.value();
   result.valid = true;
   return result;
-}
-
-[[nodiscard]] std::string describe_manifest(const Manifest& manifest) {
-  return "commit_seq=" + std::to_string(manifest.commit_seq.value()) +
-         " snapshot_seq=" + std::to_string(manifest.snapshot_seq.value()) +
-         " segment=" + std::to_string(manifest.active_segment) +
-         " offset=" + std::to_string(manifest.active_offset);
 }
 
 }  // namespace
@@ -487,6 +489,17 @@ Result<JournalEntry> JournalEntry::decode(std::span<const std::uint8_t> bytes) {
   return entry;
 }
 
+bool is_recordable(const JournalEntry& entry) {
+  if (entry.post_images.size() > kMaxPostImagesPerEntry) {
+    return false;
+  }
+  CanonicalWriter writer;
+  entry.outcome.encode(writer);
+  CanonicalReader reader(writer.data());
+  (void)MutationOutcome::decode(reader);
+  return reader.finish().has_value();
+}
+
 std::vector<std::uint8_t> encode_log_record(const LogRecordHeader& header, std::span<const std::uint8_t> payload) {
   CanonicalWriter writer;
   writer.u32(kLogRecordMagic);
@@ -768,6 +781,9 @@ struct Recovery {
   int active_slot{0};
   bool fresh{false};
   Sequence fence_high_water{};
+  int fence_slot{0};
+  std::size_t segment_count{0};
+  std::uint64_t log_bytes{0};
   std::vector<std::uint32_t> segments{};
   std::vector<Sequence> snapshots{};
 };
@@ -778,14 +794,61 @@ void add_finding(InspectionReport& report, std::string text) {
   }
 }
 
+[[nodiscard]] bool is_own_temporary(std::string_view name) {
+  return name.find(".tmp-") != std::string_view::npos &&
+         (name.starts_with("fence.bin.tmp-") || name.starts_with("snapshot-"));
+}
+
+/// Whether \p directory holds any file of a store.
+[[nodiscard]] Result<bool> holds_store(const std::filesystem::path& directory) {
+  if (path_exists(manifest_path(directory, 0)) || path_exists(manifest_path(directory, 1)) ||
+      path_exists(fence_path(directory))) {
+    return true;
+  }
+  auto entries = list_directory(directory);
+  if (!entries.has_value()) {
+    return entries.error();
+  }
+  for (const std::filesystem::path& entry : entries.value()) {
+    const std::string name = path_text(entry);
+    std::uint32_t index = 0;
+    Sequence seq{};
+    if (parse_segment_name(name, index) || parse_snapshot_name(name, seq)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The digests of the published manifests; they change with every publication.
+[[nodiscard]] std::array<Sha256Digest, 2> published_manifests(const std::filesystem::path& directory) {
+  std::array<Sha256Digest, 2> digests{};
+  for (int slot = 0; slot < 2; ++slot) {
+    digests[static_cast<std::size_t>(slot)] = read_slot(manifest_path(directory, slot)).manifest.manifest_digest;
+  }
+  return digests;
+}
+
 Result<Recovery> recover_directory(const std::filesystem::path& directory, const StoreOpenOptions& options,
                                    bool writer_mode) {
   Recovery recovery;
   InspectionReport& report = recovery.report;
   report.format_version = kManifestVersion;
-
+  // The fence is read before the manifests. A writer advances it after each
+  // publication, so a reader next to a running writer sees a mark that is at
+  // most as new as the manifest it reads afterwards.
+  const bool fence_present = path_exists(fence_path(directory));
+  std::optional<Result<std::vector<std::uint8_t>>> fence_bytes;
+  if (fence_present) {
+    fence_bytes = read_file(fence_path(directory), kFenceFileSize);
+  }
   const SlotRead slot_a = read_slot(manifest_path(directory, 0));
   const SlotRead slot_b = read_slot(manifest_path(directory, 1));
+  for (const SlotRead* slot : {&slot_a, &slot_b}) {
+    if (slot->undecided.has_value()) {
+      return slot->undecided.value();
+    }
+  }
 
   bool have_manifest = false;
   const SlotRead* other = nullptr;
@@ -830,7 +893,7 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
     return entries.error();
   }
   for (const std::filesystem::path& entry : entries.value()) {
-    const std::string name = entry.filename().string();
+    const std::string name = path_text(entry.filename());
     std::uint32_t index = 0;
     if (parse_segment_name(name, index)) {
       recovery.segments.push_back(index);
@@ -844,7 +907,6 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
   std::sort(recovery.segments.begin(), recovery.segments.end());
   std::sort(recovery.snapshots.begin(), recovery.snapshots.end());
 
-  const bool fence_present = path_exists(fence_path(directory));
   const bool any_artifact = slot_a.present || slot_b.present || fence_present || !recovery.segments.empty() ||
                             !recovery.snapshots.empty();
 
@@ -898,17 +960,17 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
   // Rollback witness.
   Sequence fence_high_water{};
   if (fence_present) {
-    auto fence_bytes = read_file(fence_path(directory), kFenceFileSize);
-    if (!fence_bytes.has_value()) {
-      return fence_bytes.error();
+    if (!fence_bytes->has_value()) {
+      return fence_bytes->error();
     }
-    if (fence_bytes.value().size() != kFenceFileSize) {
+    const std::vector<std::uint8_t>& fence_data = fence_bytes->value();
+    if (fence_data.size() != kFenceFileSize) {
       return Error(ErrorCode::kIntegrityFailure, "fence file has the wrong size and cannot be trusted");
     }
     FenceRecord best{};
     bool have_fence = false;
     for (int slot = 0; slot < 2; ++slot) {
-      const auto raw = std::span<const std::uint8_t>(fence_bytes.value().data(), fence_bytes.value().size())
+      const auto raw = std::span<const std::uint8_t>(fence_data.data(), fence_data.size())
                            .subspan(static_cast<std::size_t>(slot) * kFenceSlotSize, kFenceSlotSize);
       auto decoded = FenceRecord::decode(raw);
       if (!decoded.has_value()) {
@@ -916,6 +978,7 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
       }
       if (!have_fence || decoded.value().high_water_seq > best.high_water_seq) {
         best = decoded.value();
+        recovery.fence_slot = slot;
         have_fence = true;
       }
     }
@@ -1009,6 +1072,8 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
       return raw.error();
     }
     report.segments_scanned += 1u;
+    recovery.segment_count += 1u;
+    recovery.log_bytes += is_active ? recovery.manifest.active_offset : raw.value().size();
     report.bytes_scanned += raw.value().size();
     const std::span<const std::uint8_t> bytes(raw.value().data(), raw.value().size());
     // Only the bytes the manifest has published are committed. Anything past
@@ -1042,6 +1107,13 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
       if (record.header.seq > recovery.manifest.commit_seq) {
         torn_tail = true;
         break;
+      }
+      if (have_last_seen && record.header.seq > last_seen && record.header.seq.value() <= baseline.value() + 1u &&
+          record.header.seq.value() != last_seen.value() + 1u) {
+        // A compaction reclaims the segments the snapshot covers one by one, and
+        // one of them may have stayed behind. The records between it and this
+        // one are part of the snapshot, so the chain starts again here.
+        have_last_seen = false;
       }
       if (have_last_seen && record.header.seq.value() != last_seen.value() + 1u) {
         return Error(ErrorCode::kCorruptLog, "journal record sequence is not contiguous",
@@ -1152,8 +1224,8 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
       return entries_writer.error();
     }
     for (const std::filesystem::path& entry : entries_writer.value()) {
-      const std::string name = entry.filename().string();
-      if (name.find(".tmp-") != std::string::npos) {
+      const std::string name = path_text(entry.filename());
+      if (is_own_temporary(name)) {
         (void)remove_file_if_exists(directory / entry.filename());
         continue;
       }
@@ -1186,29 +1258,36 @@ Result<Recovery> recover_directory(const std::filesystem::path& directory, const
       }
       add_finding(report, "uncommitted journal tail was truncated at open");
     }
-    if (!fence_present || fence_high_water < recovery.manifest.commit_seq) {
+    if (!fence_present) {
+      // Recreated whole, with both of its slots, or not at all.
       FenceRecord record;
       record.high_water_seq = recovery.manifest.commit_seq;
       std::vector<std::uint8_t> bytes = record.encode();
-      if (!fence_present) {
-        // A fence file that is recreated gets both of its slots, the second
-        // one empty, as the fence of a new store does. With the first slot
-        // alone the file had half its size, and every later open refused it
-        // unless a commit had written the second slot in between.
-        bytes.resize(kFenceFileSize, 0u);
+      bytes.resize(kFenceFileSize, 0u);
+      auto written = write_file_atomic(fence_path(directory), bytes, recovery.manifest.commit_seq.value());
+      if (!written.has_value()) {
+        return written.error();
       }
+      recovery.fence_high_water = recovery.manifest.commit_seq;
+      recovery.fence_slot = 0;
+    } else if (fence_high_water < recovery.manifest.commit_seq) {
+      // Into the other slot: until it is written, this one is the only mark.
+      const int slot = 1 - recovery.fence_slot;
+      FenceRecord record;
+      record.high_water_seq = recovery.manifest.commit_seq;
       auto file = RandomAccessFile::open(fence_path(directory), true);
       if (!file.has_value()) {
         return file.error();
       }
-      auto written = file.value().write_at(static_cast<std::uint64_t>(0), bytes);
+      auto written = file.value().write_at(static_cast<std::uint64_t>(slot) * kFenceSlotSize, record.encode());
       if (!written.has_value()) {
         return written.error();
       }
       (void)file.value().flush();
+      recovery.fence_high_water = recovery.manifest.commit_seq;
+      recovery.fence_slot = slot;
     }
   }
-
   return recovery;
 }
 
@@ -1238,9 +1317,22 @@ Result<DurableOpenResult> DurableStore::open(const StoreOpenOptions& options) {
   if (!valid) {
     return valid.error();
   }
+  // Without leave to create a store, a path that holds none stays as it is.
+  if (!options.create_if_missing && !path_exists(options.directory)) {
+    return Error(ErrorCode::kStoreNotFound, "no entitlement store exists at this directory");
+  }
   auto directory_ready = ensure_directory(options.directory);
   if (!directory_ready) {
     return directory_ready.error();
+  }
+  if (!options.create_if_missing) {
+    auto present = holds_store(options.directory);
+    if (!present) {
+      return present.error();
+    }
+    if (!present.value()) {
+      return Error(ErrorCode::kStoreNotFound, "no entitlement store exists at this directory");
+    }
   }
   auto lock = WriterLock::acquire(lock_path(options.directory));
   if (!lock) {
@@ -1352,12 +1444,14 @@ Result<DurableOpenResult> DurableStore::open(const StoreOpenOptions& options) {
   store->active_offset_ = static_cast<std::uint64_t>(recovery.value().active_offset);
   store->head_record_digest_ = recovery.value().head_record_digest;
   store->fence_high_water_ = recovery.value().fence_high_water;
+  store->fence_slot_ = recovery.value().fence_slot;
+  store->log_bytes_ = recovery.value().log_bytes;
   auto active = RandomAccessFile::open(segment_path(options.directory, store->manifest_.active_segment), true);
   if (!active) {
     return active.error();
   }
   store->active_file_ = std::move(active.value());
-  store->segment_count_ = 1u;
+  store->segment_count_ = recovery.value().segment_count;
   result.state = std::move(recovery.value().state);
   result.store = std::move(store);
   return result;
@@ -1368,13 +1462,31 @@ Result<DurableOpenResult> DurableStore::open_read_only(const StoreOpenOptions& o
   if (!valid) {
     return valid.error();
   }
+  if (!path_exists(options.directory)) {
+    return Error(ErrorCode::kStoreNotFound, "no entitlement store exists at this directory");
+  }
+  // A writer may publish, and reclaim what it published before, while the files
+  // are read one after the other. What failed is read again as long as the
+  // published manifests keep changing.
+  constexpr int kMaxReadAttempts = 256;
+  auto before = published_manifests(options.directory);
   auto recovery = recover_directory(options.directory, options, false);
+  for (int attempt = 1; !recovery && attempt < kMaxReadAttempts; ++attempt) {
+    const auto after = published_manifests(options.directory);
+    if (after == before) {
+      break;
+    }
+    before = after;
+    recovery = recover_directory(options.directory, options, false);
+  }
   if (!recovery) {
     return recovery.error();
   }
   DurableOpenResult result;
   result.report = recovery.value().report;
   result.report.writer_lock_free = false;
+  result.segment_count = recovery.value().segment_count;
+  result.log_bytes = recovery.value().log_bytes;
   result.state = std::move(recovery.value().state);
   return result;
 }
@@ -1382,6 +1494,23 @@ Result<DurableOpenResult> DurableStore::open_read_only(const StoreOpenOptions& o
 Result<void> DurableStore::rotate_segment() {
   if (manifest_.active_segment == 0xFFFFFFFFu) {
     return Error(ErrorCode::kCapacityExhausted, "journal segment index space is exhausted");
+  }
+  // A commit that failed before its publication leaves its record behind the
+  // committed bytes. A segment that is no longer the active one is read to its
+  // end, so the record must not stay there.
+  auto length = active_file_.size();
+  if (!length) {
+    return length.error();
+  }
+  if (length.value() != active_offset_) {
+    auto cut = active_file_.truncate(active_offset_);
+    if (!cut) {
+      return cut.error();
+    }
+    auto settled = active_file_.flush();
+    if (!settled) {
+      return settled.error();
+    }
   }
   const std::uint32_t next_index = manifest_.active_segment + 1u;
   const std::filesystem::path path = segment_path(directory_, next_index);
@@ -1446,6 +1575,7 @@ Result<void> DurableStore::publish_manifest(const StateCore& state_after, Sha256
   if (!file) {
     return file.error();
   }
+  unsettled_ = true;
   auto written = file.value().write_at(0, bytes);
   if (!written) {
     return written.error();
@@ -1461,6 +1591,7 @@ Result<void> DurableStore::publish_manifest(const StateCore& state_after, Sha256
   if (read_back.value() != bytes) {
     return Error(ErrorCode::kIntegrityFailure, "manifest did not read back byte-identically");
   }
+  unsettled_ = false;
   bytes_written_ += bytes.size();
   manifest_ = next;
   active_slot_ = next_slot;
@@ -1504,6 +1635,10 @@ Result<void> DurableStore::advance_fence(Sequence seq) {
 Result<void> DurableStore::commit(const JournalEntry& entry, const StateCore& state_after) {
   if (read_only_) {
     return Error(ErrorCode::kReadOnlyStore, "this store was opened read-only");
+  }
+  if (unsettled_) {
+    return Error(ErrorCode::kIoError,
+                 "an earlier publication failed and may have taken effect; open the store again to go on");
   }
   if (entry.outcome.code != ErrorCode::kOk) {
     return Error(ErrorCode::kInternalError, "refusing to commit a refused outcome");
@@ -1573,6 +1708,7 @@ Result<void> DurableStore::commit(const JournalEntry& entry, const StateCore& st
   active_offset_ += record.size();
   head_record_digest_ = record_digest;
   bytes_written_ += record.size();
+  log_bytes_ += record.size();
   if (observer) {
     observer(CommitStage::kAfterManifestPublish);
   }
@@ -1587,6 +1723,10 @@ Result<CompactionReport> DurableStore::write_snapshot(const StateCore& state) {
   CompactionReport report;
   if (read_only_) {
     return Error(ErrorCode::kReadOnlyStore, "this store was opened read-only");
+  }
+  if (unsettled_) {
+    return Error(ErrorCode::kIoError,
+                 "an earlier publication failed and may have taken effect; open the store again to go on");
   }
   if (state.commit_seq != manifest_.commit_seq) {
     return Error(ErrorCode::kInternalError, "snapshot request does not match the committed sequence");
@@ -1621,24 +1761,24 @@ Result<CompactionReport> DurableStore::write_snapshot(const StateCore& state) {
     return entries.error();
   }
   for (const std::filesystem::path& entry : entries.value()) {
-    const std::string name = entry.filename().string();
+    const std::string name = path_text(entry.filename());
     std::uint32_t index = 0;
     if (parse_segment_name(name, index) && index < manifest_.active_segment) {
-      const auto size = file_size_bytes(directory_ / entry.filename());
-      if (size.has_value()) {
-        report.bytes_reclaimed += size.value();
+      const std::uint64_t size = file_size_bytes(directory_ / entry.filename()).value_or(0u);
+      if (remove_file(directory_ / entry.filename())) {
+        report.bytes_reclaimed += size;
+        report.segments_removed += 1u;
+        segment_count_ -= 1u;
+        log_bytes_ -= std::min(log_bytes_, size);
       }
-      (void)remove_file_if_exists(directory_ / entry.filename());
-      report.segments_removed += 1u;
       continue;
     }
     Sequence seq{};
     if (parse_snapshot_name(name, seq) && seq != manifest_.snapshot_seq) {
-      const auto size = file_size_bytes(directory_ / entry.filename());
-      if (size.has_value()) {
-        report.bytes_reclaimed += size.value();
+      const std::uint64_t size = file_size_bytes(directory_ / entry.filename()).value_or(0u);
+      if (remove_file(directory_ / entry.filename())) {
+        report.bytes_reclaimed += size;
       }
-      (void)remove_file_if_exists(directory_ / entry.filename());
     }
   }
   report.performed = true;

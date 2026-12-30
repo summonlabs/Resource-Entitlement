@@ -3,6 +3,7 @@
 
 #include "fileio.hpp"
 
+#include <exception>
 #include <atomic>
 #include <cstring>
 #include <string>
@@ -25,6 +26,19 @@
 #endif
 
 namespace entl::detail {
+std::string path_text(const std::filesystem::path& path) {
+  try {
+    const std::u8string text = path.u8string();
+    return std::string(text.begin(), text.end());
+  } catch (const std::exception&) {
+    std::string text;
+    for (const auto unit : path.native()) {
+      text.push_back(unit > 0 && unit < 0x80 ? static_cast<char>(unit) : '?');
+    }
+    return text;
+  }
+}
+
 namespace {
 
 std::atomic<std::uint64_t> g_temporary_counter{0};
@@ -37,7 +51,13 @@ std::atomic<std::uint64_t> g_temporary_counter{0};
     return raw;
   }
   std::error_code ec;
-  std::filesystem::path absolute = std::filesystem::weakly_canonical(path, ec);
+  // A relative path without an existing part stays relative in
+  // weakly_canonical, and the extended namespace knows no current directory.
+  std::filesystem::path whole = path;
+  if (path.is_relative()) {
+    whole = std::filesystem::current_path(ec) / path;
+  }
+  std::filesystem::path absolute = std::filesystem::weakly_canonical(whole, ec);
   if (ec) {
     absolute = std::filesystem::absolute(path, ec);
   }
@@ -56,14 +76,14 @@ std::atomic<std::uint64_t> g_temporary_counter{0};
 
 [[nodiscard]] Error win32_error(const char* operation, const std::filesystem::path& path, DWORD code) {
   return Error(ErrorCode::kIoError, std::string(operation) + " failed",
-               "win32=" + std::to_string(code) + " path=" + path.filename().string());
+               "win32=" + std::to_string(code) + " path=" + path_text(path.filename()));
 }
 
 #else
 
 [[nodiscard]] Error posix_error(const char* operation, const std::filesystem::path& path, int code) {
   return Error(ErrorCode::kIoError, std::string(operation) + " failed",
-               "errno=" + std::to_string(code) + " path=" + path.filename().string());
+               "errno=" + std::to_string(code) + " path=" + path_text(path.filename()));
 }
 
 #endif
@@ -91,10 +111,10 @@ Result<void> ensure_directory(const std::filesystem::path& path) {
   const std::filesystem::path target = long_path(path);
   if (std::filesystem::exists(target, ec)) {
     if (ec) {
-      return Error(ErrorCode::kPathError, "cannot query store directory", path.string());
+      return Error(ErrorCode::kPathError, "cannot query store directory", path_text(path));
     }
     if (!std::filesystem::is_directory(target, ec) || ec) {
-      return Error(ErrorCode::kNotADirectory, "store path exists but is not a directory", path.string());
+      return Error(ErrorCode::kNotADirectory, "store path exists but is not a directory", path_text(path));
     }
     return {};
   }
@@ -103,12 +123,37 @@ Result<void> ensure_directory(const std::filesystem::path& path) {
     return Error(ErrorCode::kPathError, "cannot create store directory", ec.message());
   }
   if (!std::filesystem::is_directory(target, ec) || ec) {
-    return Error(ErrorCode::kNotADirectory, "store path is not a directory after creation", path.string());
+    return Error(ErrorCode::kNotADirectory, "store path is not a directory after creation", path_text(path));
   }
   return {};
 }
 
 Result<std::vector<std::filesystem::path>> list_directory(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  // Without directory_iterator: beyond the legacy path limit that of some
+  // standard libraries lists the current directory instead.
+  std::wstring pattern = to_extended_path(path);
+  pattern += pattern.back() == L'\\' ? L"*" : L"\\*";
+  std::vector<std::filesystem::path> entries;
+  WIN32_FIND_DATAW entry{};
+  const HANDLE search = FindFirstFileW(pattern.c_str(), &entry);
+  if (search == INVALID_HANDLE_VALUE) {
+    return Error(ErrorCode::kPathError, "cannot enumerate store directory",
+                 "win32=" + std::to_string(GetLastError()));
+  }
+  do {
+    const std::wstring name(entry.cFileName);
+    if (name != L"." && name != L"..") {
+      entries.emplace_back(name);
+    }
+  } while (FindNextFileW(search, &entry) != 0);
+  const DWORD code = GetLastError();
+  (void)FindClose(search);
+  if (code != ERROR_NO_MORE_FILES) {
+    return Error(ErrorCode::kPathError, "cannot enumerate store directory", "win32=" + std::to_string(code));
+  }
+  return entries;
+#else
   std::error_code ec;
   std::vector<std::filesystem::path> entries;
   std::filesystem::directory_iterator iterator(long_path(path), ec);
@@ -124,6 +169,7 @@ Result<std::vector<std::filesystem::path>> list_directory(const std::filesystem:
     }
   }
   return entries;
+#endif
 }
 
 Result<std::uint64_t> file_size_bytes(const std::filesystem::path& path) {
@@ -169,7 +215,7 @@ Result<std::vector<std::uint8_t>> read_file(const std::filesystem::path& path, s
   }
   if (size.QuadPart < 0 || static_cast<std::uint64_t>(size.QuadPart) > max_bytes) {
     CloseHandle(handle);
-    return Error(ErrorCode::kLimitExceeded, "file exceeds the configured read bound", path.filename().string());
+    return Error(ErrorCode::kLimitExceeded, "file exceeds the configured read bound", path_text(path.filename()));
   }
   std::vector<std::uint8_t> buffer(static_cast<std::size_t>(size.QuadPart));
   std::size_t offset = 0;
@@ -203,7 +249,7 @@ Result<std::vector<std::uint8_t>> read_file(const std::filesystem::path& path, s
   }
   if (info.st_size < 0 || static_cast<std::uint64_t>(info.st_size) > max_bytes) {
     ::close(descriptor);
-    return Error(ErrorCode::kLimitExceeded, "file exceeds the configured read bound", path.filename().string());
+    return Error(ErrorCode::kLimitExceeded, "file exceeds the configured read bound", path_text(path.filename()));
   }
   std::vector<std::uint8_t> buffer(static_cast<std::size_t>(info.st_size));
   std::size_t offset = 0;
@@ -662,6 +708,33 @@ Result<WriterLock> WriterLock::acquire(const std::filesystem::path& lock_path) {
   lock.state_ = std::make_unique<State>();
   lock.state_->descriptor = descriptor;
   return lock;
+#endif
+}
+
+bool WriterLock::is_free(const std::filesystem::path& lock_path) {
+#if defined(_WIN32)
+  const std::wstring wide = to_extended_path(lock_path);
+  HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    const DWORD code = GetLastError();
+    return code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
+  }
+  // A read of the locked byte fails while a writer holds it, and takes nothing
+  // from a writer that opens the store at this moment.
+  char byte = 0;
+  DWORD count = 0;
+  const bool readable = ReadFile(handle, &byte, 1, &count, nullptr) != 0;
+  CloseHandle(handle);
+  return readable;
+#else
+  const int descriptor = ::open(lock_path.string().c_str(), O_RDONLY | O_CLOEXEC);
+  if (descriptor < 0) {
+    return errno == ENOENT;
+  }
+  const bool free = ::flock(descriptor, LOCK_SH | LOCK_NB) == 0;
+  ::close(descriptor);
+  return free;
 #endif
 }
 

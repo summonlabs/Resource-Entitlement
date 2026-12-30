@@ -24,6 +24,7 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -154,18 +155,48 @@ std::filesystem::path system_temp_root() {
   return path;
 }
 
-void remove_tree_force(const std::filesystem::path& path) noexcept {
-  std::error_code ec;
 #if defined(_WIN32)
-  // Very long paths exceed the legacy limit unless the extended prefix is used.
-  const std::filesystem::path target(extended_path(path));
-#else
-  const std::filesystem::path target = path;
+namespace {
+
+/// Works on extended paths itself: remove_all of some standard libraries does
+/// not end on a tree beyond the legacy path limit.
+void remove_wide_tree(const std::wstring& path) {
+  WIN32_FIND_DATAW entry{};
+  const HANDLE search = FindFirstFileW((path + L"\\*").c_str(), &entry);
+  if (search != INVALID_HANDLE_VALUE) {
+    do {
+      const std::wstring name(entry.cFileName);
+      if (name == L"." || name == L"..") {
+        continue;
+      }
+      const std::wstring child = path + L"\\" + name;
+      const bool directory = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+      if (directory && (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0u) {
+        remove_wide_tree(child);
+        continue;
+      }
+      // Windows refuses to delete read-only files.
+      (void)SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+      (void)(directory ? RemoveDirectoryW(child.c_str()) : DeleteFileW(child.c_str()));
+    } while (FindNextFileW(search, &entry) != 0);
+    (void)FindClose(search);
+  }
+  (void)RemoveDirectoryW(path.c_str());
+}
+
+}  // namespace
 #endif
+
+void remove_tree_force(const std::filesystem::path& path) noexcept {
+#if defined(_WIN32)
+  std::filesystem::path target = path;
+  remove_wide_tree(extended_path(target.make_preferred()));
+#else
+  std::error_code ec;
+  const std::filesystem::path& target = path;
   if (!std::filesystem::exists(target, ec)) {
     return;
   }
-  // Clear read-only attributes first: Windows refuses to delete them.
   std::filesystem::recursive_directory_iterator iterator(
       target, std::filesystem::directory_options::skip_permission_denied, ec);
   if (!ec) {
@@ -174,13 +205,8 @@ void remove_tree_force(const std::filesystem::path& path) noexcept {
       std::error_code entry_ec;
       const auto status = iterator->symlink_status(entry_ec);
       if (!entry_ec && std::filesystem::is_regular_file(status)) {
-#if defined(_WIN32)
-        const std::wstring wide = extended_path(iterator->path());
-        (void)SetFileAttributesW(wide.c_str(), FILE_ATTRIBUTE_NORMAL);
-#else
         std::filesystem::permissions(iterator->path(), std::filesystem::perms::owner_all,
                                      std::filesystem::perm_options::add, entry_ec);
-#endif
       }
       iterator.increment(ec);
       if (ec) {
@@ -189,6 +215,7 @@ void remove_tree_force(const std::filesystem::path& path) noexcept {
     }
   }
   std::filesystem::remove_all(target, ec);
+#endif
 }
 
 TempDirectory::TempDirectory(std::string_view hint) {

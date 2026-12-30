@@ -184,7 +184,7 @@ JsonWriter& JsonWriter::value(unsigned long long number) {
 
 JsonWriter& JsonWriter::value(double number) {
   if (!(number == number) || number > 1.0e308 || number < -1.0e308) {
-    return value(0.0f);
+    return value(0.0);
   }
   std::array<char, 64> buffer{};
   const int written = std::snprintf(buffer.data(), buffer.size(), "%.6f", number);

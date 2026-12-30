@@ -71,11 +71,14 @@ bool run_case(const TestCase& test) {
 
 int run_all(int argc, char** argv) {
   std::string filter;
+  std::string only;
   bool list_only = false;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
     if (argument.rfind("--filter=", 0) == 0) {
       filter = argument.substr(9);
+    } else if (argument == "--case" && i + 1 < argc) {
+      only = argv[++i];
     } else if (argument == "--list") {
       list_only = true;
     }
@@ -84,7 +87,7 @@ int run_all(int argc, char** argv) {
   int ran = 0;
   for (const TestCase& test : Registry::instance().cases()) {
     const std::string full = test.suite + "." + test.name;
-    if (!filter.empty() && full.find(filter) == std::string::npos) {
+    if ((!filter.empty() && full.find(filter) == std::string::npos) || (!only.empty() && test.name != only)) {
       continue;
     }
     if (list_only) {
@@ -98,6 +101,10 @@ int run_all(int argc, char** argv) {
   }
   if (list_only) {
     return 0;
+  }
+  if (!only.empty() && ran == 0) {
+    std::cout << "no such test case: " << only << "\n";
+    return 1;
   }
   std::cout << "\n" << (ran - failed) << "/" << ran << " test cases passed\n";
   if (failed != 0) {

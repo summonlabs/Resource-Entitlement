@@ -223,30 +223,39 @@ Result<std::string> KvDocument::require(std::string_view key) const {
   return found.value();
 }
 
-Result<std::string> read_text_source(const std::string& path) {
+std::filesystem::path to_path(const std::string& text) {
+  return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+
+std::string to_text(const std::filesystem::path& path) {
+  const std::u8string text = path.u8string();
+  return std::string(text.begin(), text.end());
+}
+
+Result<std::string> read_text_source(const std::string& path, std::size_t max_bytes) {
   if (path == "-") {
     std::ostringstream buffer;
     std::string line;
     std::size_t total = 0;
     while (std::getline(std::cin, line)) {
       total += line.size() + 1u;
-      if (total > kMaxRequestBytes) {
+      if (total > max_bytes) {
         return Error(ErrorCode::kTooLong, "standard input exceeds the supported size bound");
       }
       buffer << line << '\n';
     }
     return buffer.str();
   }
-  std::ifstream stream(path, std::ios::binary);
+  std::ifstream stream(to_path(path), std::ios::binary);
   if (!stream) {
     return Error(ErrorCode::kIoError, "cannot open request file", path);
   }
   std::string content;
-  content.resize(kMaxRequestBytes + 1u);
+  content.resize(max_bytes + 1u);
   stream.read(content.data(), static_cast<std::streamsize>(content.size()));
   const auto read = static_cast<std::size_t>(stream.gcount());
   content.resize(read);
-  if (read > kMaxRequestBytes) {
+  if (read > max_bytes) {
     return Error(ErrorCode::kTooLong, "request file exceeds the supported size bound", path);
   }
   return content;
@@ -256,8 +265,8 @@ std::string to_hex(const std::vector<std::uint8_t>& bytes) {
   return bytes_to_hex(std::span<const std::uint8_t>(bytes.data(), bytes.size()));
 }
 
-Result<std::vector<std::uint8_t>> from_hex(std::string_view text) {
-  if ((text.size() % 2u) != 0u || text.size() > 2u * kMaxRequestBytes) {
+Result<std::vector<std::uint8_t>> from_hex(std::string_view text, std::size_t max_bytes) {
+  if ((text.size() % 2u) != 0u || text.size() > 2u * max_bytes) {
     return Error(ErrorCode::kInvalidDigest, "hexadecimal text has an invalid length");
   }
   auto decoded = hex_to_bytes(text, 0u);

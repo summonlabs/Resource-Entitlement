@@ -40,14 +40,14 @@ function(resource_entitlement_strict_warnings target)
             target_compile_options(${target} PRIVATE /WX)
         endif()
         if(RESOURCE_ENTITLEMENT_ENABLE_ASAN)
-            target_compile_options(${target} PRIVATE /fsanitize=address)
-            target_link_options(${target} PRIVATE /INCREMENTAL:NO)
+            target_compile_options(${target} PRIVATE /fsanitize=address /Zi)
+            target_link_options(${target} PRIVATE /INCREMENTAL:NO /DEBUG)
         endif()
     else()
         target_compile_options(${target} PRIVATE
             -Wall -Wextra -Wpedantic -Wshadow -Wundef -Wcast-qual -Wold-style-cast
             -Wnon-virtual-dtor -Woverloaded-virtual -Wdouble-promotion -Wformat=2
-            -Wconversion -Wsign-conversion -Wuseless-cast -Wzero-as-null-pointer-constant)
+            -Wconversion -Wsign-conversion -Wzero-as-null-pointer-constant)
         if(RESOURCE_ENTITLEMENT_WARNINGS_AS_ERRORS)
             target_compile_options(${target} PRIVATE -Werror)
         endif()
@@ -86,11 +86,20 @@ target_include_directories(resource_entitlement
 
 resource_entitlement_strict_warnings(resource_entitlement)
 target_compile_features(resource_entitlement PUBLIC cxx_std_20)
+
+find_package(Threads REQUIRED)
+target_link_libraries(resource_entitlement PUBLIC Threads::Threads)
 set_target_properties(resource_entitlement PROPERTIES
     OUTPUT_NAME resource_entitlement
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
+if(BUILD_SHARED_LIBS)
+    # The headers mark no symbol for export.
+    set_target_properties(resource_entitlement PROPERTIES
+        CXX_VISIBILITY_PRESET default
+        WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
 
 if(WIN32)
     target_compile_definitions(resource_entitlement PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -110,6 +119,10 @@ if(RESOURCE_ENTITLEMENT_BUILD_CLI)
     target_link_libraries(entl PRIVATE resource_entitlement)
     resource_entitlement_strict_warnings(entl)
     set_target_properties(entl PROPERTIES OUTPUT_NAME entl)
+    if(MINGW)
+        # The tool starts in wmain.
+        target_link_options(entl PRIVATE -municode)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

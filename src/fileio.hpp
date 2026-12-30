@@ -20,6 +20,10 @@ namespace entl::detail {
 /// Largest file this library will ever read into memory in one call.
 inline constexpr std::uint64_t kMaxReadableFileBytes = 1ull << 31;  // 2 GiB
 
+/// The path as UTF-8 text for messages and name checks; never throws, whatever
+/// characters the name holds.
+[[nodiscard]] std::string path_text(const std::filesystem::path& path);
+
 [[nodiscard]] bool path_exists(const std::filesystem::path& path);
 
 [[nodiscard]] Result<void> ensure_directory(const std::filesystem::path& path);
@@ -81,6 +85,9 @@ public:
 
   /// Returns kWriterLockHeld when another process already holds the lock.
   [[nodiscard]] static Result<WriterLock> acquire(const std::filesystem::path& lock_path);
+
+  /// Whether no process holds the lock. Creates nothing.
+  [[nodiscard]] static bool is_free(const std::filesystem::path& lock_path);
 
   [[nodiscard]] bool held() const noexcept;
 

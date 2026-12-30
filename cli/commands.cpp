@@ -186,6 +186,20 @@ template <class T>
   return entl::SystemClock{}.now();
 }
 
+/// The instant a mutation is evaluated at. A retry that names no instant of its
+/// own is sent with the one the first attempt was recorded with, so the ledger
+/// recognises it as the same request.
+[[nodiscard]] Result<entl::Timestamp> resolve_mutation_now(const Args& args, const entl::Store& store,
+                                                           const entl::RequestId& request_id) {
+  if (!args.has("now")) {
+    const auto recorded = store.lookup_outcome(request_id);
+    if (recorded.has_value()) {
+      return recorded->committed_at;
+    }
+  }
+  return resolve_now(args);
+}
+
 [[nodiscard]] Result<bool> resolve_require_admission(const Args& args) {
   return args.optional_bool("require-admission-evidence", true);
 }
@@ -196,7 +210,7 @@ template <class T>
     return directory.error();
   }
   entl::StoreOpenOptions options;
-  options.directory = std::filesystem::path(directory.value());
+  options.directory = to_path(directory.value());
   auto fence = args.optional_bool("fence-on-open", false);
   if (!fence.has_value()) {
     return fence.error();
@@ -228,7 +242,7 @@ template <class T>
     return directory.error();
   }
   entl::StoreOpenOptions options;
-  options.directory = std::filesystem::path(directory.value());
+  options.directory = to_path(directory.value());
   options.read_only = true;
   auto opened = entl::Store::open(options);
   if (!opened.has_value()) {
@@ -360,51 +374,6 @@ void write_entitlement(JsonWriter& json, const entl::Entitlement& record) {
   json.end_object();
 }
 
-void write_outcome(JsonWriter& json, const entl::MutationOutcome& outcome) {
-  json.begin_object();
-  json.key("ok").value(outcome.accepted());
-  json.key("replayed").value(outcome.replayed);
-  json.key("request_id").value(outcome.request_id.to_hex());
-  json.key("commit_seq").value(static_cast<unsigned long long>(outcome.commit_seq.value()));
-  json.key("primary_id").value(outcome.primary_id.to_hex());
-  json.key("primary_revision").value(static_cast<unsigned long long>(outcome.primary_revision.value()));
-  json.key("affected").begin_array();
-  for (const entl::EntitlementId& id : outcome.affected) {
-    json.value(id.to_hex());
-  }
-  json.end_array();
-  json.key("message").value(outcome.message);
-  json.end_object();
-}
-
-void write_decision(JsonWriter& json, const entl::VerificationDecision& decision) {
-  json.begin_object();
-  json.key("ok").value(true);
-  json.key("authorized").value(decision.authorized);
-  json.key("code").value(entl::error_code_name(decision.primary));
-  json.key("explanation").value(decision.explanation);
-  json.key("id").value(decision.id.to_hex());
-  json.key("revision").value(static_cast<unsigned long long>(decision.revision.value()));
-  json.key("control_epoch").value(static_cast<unsigned long long>(decision.control_epoch.value()));
-  json.key("observed_commit_seq")
-      .value(static_cast<unsigned long long>(decision.observed_commit_seq.value()));
-  json.key("decision_time");
-  write_timestamp(json, decision.decision_time);
-  json.key("stale").value(decision.stale);
-  json.key("remaining");
-  write_quantity(json, decision.remaining);
-  json.key("binding_digest").value(decision.binding_digest.to_hex());
-  if (!decision.token_digest.is_zero()) {
-    json.key("token_digest").value(decision.token_digest.to_hex());
-  }
-  json.key("secondary_faults").begin_array();
-  for (const ErrorCode code : decision.secondary_faults) {
-    json.value(entl::error_code_name(code));
-  }
-  json.end_array();
-  json.end_object();
-}
-
 // ---------------------------------------------------------------------------
 // Command option sets
 // ---------------------------------------------------------------------------
@@ -503,7 +472,7 @@ int cmd_init(const Args& args) {
     return emit_error(directory.error());
   }
   entl::StoreOpenOptions options;
-  options.directory = std::filesystem::path(directory.value());
+  options.directory = to_path(directory.value());
   options.create_if_missing = true;
   auto capacity = args.optional_u64("idempotency-capacity", 8192u);
   if (!capacity.has_value()) {
@@ -521,7 +490,7 @@ int cmd_init(const Args& args) {
   JsonWriter json;
   json.begin_object();
   json.key("ok").value(true);
-  json.key("directory").value(std::filesystem::absolute(options.directory).string());
+  json.key("directory").value(to_text(std::filesystem::absolute(options.directory)));
   json.key("authority_revision")
       .value(static_cast<unsigned long long>(opened.value()->authority().revision.value()));
   json.key("control_epoch")
@@ -545,13 +514,13 @@ int cmd_authority(const Args& args) {
   if (!store.has_value()) {
     return emit_error(store.error());
   }
-  auto now = resolve_now(args);
-  if (!now.has_value()) {
-    return emit_error(now.error());
-  }
   auto request_id_value = resolve_request_id(args, "authority");
   if (!request_id_value.has_value()) {
     return emit_error(request_id_value.error());
+  }
+  auto now = resolve_mutation_now(args, *store.value(), request_id_value.value());
+  if (!now.has_value()) {
+    return emit_error(now.error());
   }
   auto publisher = args.require("publisher");
   if (!publisher.has_value()) {
@@ -566,6 +535,11 @@ int cmd_authority(const Args& args) {
   request.request_id = request_id_value.value();
   request.now = now.value();
   request.expected_snapshot_revision = store.value()->authority().revision;
+  // A retry follows the snapshot its first attempt followed.
+  const auto recorded = store.value()->lookup_outcome(request.request_id);
+  if (recorded.has_value() && recorded->primary_revision.is_set()) {
+    request.expected_snapshot_revision = entl::Revision::from_value(recorded->primary_revision.value() - 1u);
+  }
   request.publisher = publisher_id.value();
   auto capacity = args.optional_u64("capacity-generation", 0u);
   if (!capacity.has_value()) {
@@ -654,10 +628,6 @@ int cmd_grant(const Args& args) {
   if (!store.has_value()) {
     return emit_error(store.error());
   }
-  auto now = resolve_now(args);
-  if (!now.has_value()) {
-    return emit_error(now.error());
-  }
   auto source = args.require("request");
   if (!source.has_value()) {
     return emit_error(source.error());
@@ -674,9 +644,13 @@ int cmd_grant(const Args& args) {
     return emit_error(document.error());
   }
   const KvDocument& doc = document.value();
+  for (const auto& entry : doc.entries()) {
+    if (entry.second.empty() && entry.first != "note") {
+      return emit_error(Error(ErrorCode::kMissingField, "request key has no value", entry.first));
+    }
+  }
 
   entl::GrantRequest request;
-  request.now = now.value();
   auto request_id_value = args.optional("request-id");
   if (request_id_value.has_value()) {
     auto parsed = parse_request_id(request_id_value.value());
@@ -690,6 +664,19 @@ int cmd_grant(const Args& args) {
       return emit_error(derived.error());
     }
     request.request_id = derived.value();
+  }
+  auto now = resolve_mutation_now(args, *store.value(), request.request_id);
+  if (!now.has_value()) {
+    return emit_error(now.error());
+  }
+  request.now = now.value();
+  if (!request_id_value.has_value()) {
+    // The document alone is the identity here: the same document is the same
+    // request, whatever instant the retry names.
+    const auto recorded = store.value()->lookup_outcome(request.request_id);
+    if (recorded.has_value()) {
+      request.now = recorded->committed_at;
+    }
   }
 
   auto tenant = parse_identifier<entl::TenantId>(doc.require("tenant").value_or(""), "tenant identity");
@@ -752,7 +739,14 @@ int cmd_grant(const Args& args) {
   if (!expires.has_value()) return emit_error(expires.error());
   request.expires_at = expires.value();
 
-  auto admission = parse_digest(doc.require("admission-digest").value_or(""), "admission-digest");
+  auto require_evidence = resolve_require_admission(args);
+  if (!require_evidence.has_value()) return emit_error(require_evidence.error());
+  // The all-zero digest says "no evidence supplied", which only a caller that
+  // asks for it may record.
+  const std::string admission_text = doc.require("admission-digest").value_or("");
+  auto admission = !require_evidence.value() && admission_text == entl::Sha256Digest{}.to_hex()
+                       ? Result<entl::Sha256Digest>(entl::Sha256Digest{})
+                       : parse_digest(admission_text, "admission-digest");
   if (!admission.has_value()) return emit_error(admission.error());
   request.admission_decision_digest = admission.value();
 
@@ -1031,14 +1025,14 @@ int cmd_verify_token(const Args& args) {
   if (!token_text.has_value()) return emit_error(token_text.error());
   std::string hex = token_text.value();
   if (hex.rfind("file:", 0) == 0) {
-    auto content = read_text_source(hex.substr(5u));
+    auto content = read_text_source(hex.substr(5u), (2u * kMaxTokenBytes) + 2u);
     if (!content.has_value()) return emit_error(content.error());
     hex = content.value();
     while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ')) {
       hex.pop_back();
     }
   }
-  auto bytes = from_hex(hex);
+  auto bytes = from_hex(hex, kMaxTokenBytes);
   if (!bytes.has_value()) return emit_error(bytes.error());
   entl::VerifyTokenRequest request;
   request.now = now.value();
@@ -1066,13 +1060,15 @@ int cmd_verify_token(const Args& args) {
 }
 
 int cmd_lifecycle(const Args& args, const std::string& command) {
-  auto rejected = reject(args, {"dir", "id", "revision", "actor", "note", "now", "request-id", "reason",
-                                "cascade", "require-admission-evidence", "idempotency-capacity"});
+  std::vector<std::string> allowed = {"dir", "id", "revision", "actor", "note", "now", "request-id",
+                                      "require-admission-evidence", "idempotency-capacity"};
+  if (command == "revoke") {
+    allowed.insert(allowed.end(), {"reason", "cascade"});
+  }
+  auto rejected = reject(args, std::move(allowed));
   if (!rejected) return emit_error(rejected.error());
   auto store = open_writer(args);
   if (!store.has_value()) return emit_error(store.error());
-  auto now = resolve_now(args);
-  if (!now.has_value()) return emit_error(now.error());
   auto id = parse_entitlement_id(args.require("id").value_or(""));
   if (!id.has_value()) return emit_error(id.error());
   auto revision = args.require_u64("revision");
@@ -1081,6 +1077,8 @@ int cmd_lifecycle(const Args& args, const std::string& command) {
   if (!actor.has_value()) return emit_error(actor.error());
   auto request_id_value = resolve_request_id(args, command);
   if (!request_id_value.has_value()) return emit_error(request_id_value.error());
+  auto now = resolve_mutation_now(args, *store.value(), request_id_value.value());
+  if (!now.has_value()) return emit_error(now.error());
 
   Result<entl::MutationOutcome> outcome = Error(ErrorCode::kInternalError, "unreachable");
   if (command == "suspend") {
@@ -1163,8 +1161,6 @@ int cmd_accounting(const Args& args, bool drawing) {
   if (!rejected) return emit_error(rejected.error());
   auto store = open_writer(args);
   if (!store.has_value()) return emit_error(store.error());
-  auto now = resolve_now(args);
-  if (!now.has_value()) return emit_error(now.error());
   auto id = parse_entitlement_id(args.require("id").value_or(""));
   if (!id.has_value()) return emit_error(id.error());
   auto revision = args.require_u64("revision");
@@ -1176,6 +1172,8 @@ int cmd_accounting(const Args& args, bool drawing) {
   if (!quantity.has_value()) return emit_error(quantity.error());
   auto request_id_value = resolve_request_id(args, name);
   if (!request_id_value.has_value()) return emit_error(request_id_value.error());
+  auto now = resolve_mutation_now(args, *store.value(), request_id_value.value());
+  if (!now.has_value()) return emit_error(now.error());
 
   entl::MutationOutcome outcome;
   if (drawing) {
@@ -1230,8 +1228,6 @@ int cmd_transfer(const Args& args) {
   if (!rejected) return emit_error(rejected.error());
   auto store = open_writer(args);
   if (!store.has_value()) return emit_error(store.error());
-  auto now = resolve_now(args);
-  if (!now.has_value()) return emit_error(now.error());
   auto id = parse_entitlement_id(args.require("id").value_or(""));
   if (!id.has_value()) return emit_error(id.error());
   auto revision = args.require_u64("revision");
@@ -1246,6 +1242,8 @@ int cmd_transfer(const Args& args) {
   }
   auto request_id_value = resolve_request_id(args, "transfer");
   if (!request_id_value.has_value()) return emit_error(request_id_value.error());
+  auto now = resolve_mutation_now(args, *store.value(), request_id_value.value());
+  if (!now.has_value()) return emit_error(now.error());
 
   entl::TransferRequest request;
   request.request_id = request_id_value.value();
@@ -1261,9 +1259,11 @@ int cmd_transfer(const Args& args) {
                                    args.require("quantity").value_or(""));
     if (!quantity.has_value()) return emit_error(quantity.error());
     request.quantity = quantity.value();
-  } else if (args.has("quantity")) {
+  } else if (args.has("quantity") || args.has("unit")) {
     return emit_error(Error(ErrorCode::kUnexpectedField,
                             "a move transfers the whole remaining quantity; omit --quantity"));
+  } else if (args.has("priority-class") || args.has("priority-rank")) {
+    return emit_error(Error(ErrorCode::kUnexpectedField, "a move keeps the priority of the record; omit it"));
   }
   const auto priority_class_text = args.optional("priority-class");
   if (priority_class_text.has_value()) {
@@ -1307,8 +1307,6 @@ int cmd_merge(const Args& args) {
   if (!rejected) return emit_error(rejected.error());
   auto store = open_writer(args);
   if (!store.has_value()) return emit_error(store.error());
-  auto now = resolve_now(args);
-  if (!now.has_value()) return emit_error(now.error());
   auto first = parse_entitlement_id(args.require("first").value_or(""));
   if (!first.has_value()) return emit_error(first.error());
   auto second = parse_entitlement_id(args.require("second").value_or(""));
@@ -1321,6 +1319,8 @@ int cmd_merge(const Args& args) {
   if (!actor.has_value()) return emit_error(actor.error());
   auto request_id_value = resolve_request_id(args, "merge");
   if (!request_id_value.has_value()) return emit_error(request_id_value.error());
+  auto now = resolve_mutation_now(args, *store.value(), request_id_value.value());
+  if (!now.has_value()) return emit_error(now.error());
 
   entl::MergeRequest request;
   request.request_id = request_id_value.value();
@@ -1356,8 +1356,6 @@ int cmd_reissue(const Args& args) {
   if (!rejected) return emit_error(rejected.error());
   auto store = open_writer(args);
   if (!store.has_value()) return emit_error(store.error());
-  auto now = resolve_now(args);
-  if (!now.has_value()) return emit_error(now.error());
   auto id = parse_entitlement_id(args.require("id").value_or(""));
   if (!id.has_value()) return emit_error(id.error());
   auto revision = args.require_u64("revision");
@@ -1366,6 +1364,8 @@ int cmd_reissue(const Args& args) {
   if (!actor.has_value()) return emit_error(actor.error());
   auto request_id_value = resolve_request_id(args, "reissue");
   if (!request_id_value.has_value()) return emit_error(request_id_value.error());
+  auto now = resolve_mutation_now(args, *store.value(), request_id_value.value());
+  if (!now.has_value()) return emit_error(now.error());
   auto keep = args.optional_bool("keep-binding", false);
   if (!keep.has_value()) return emit_error(keep.error());
 
@@ -1554,7 +1554,7 @@ int cmd_inspect(const Args& args) {
   if (!rejected) return emit_error(rejected.error());
   auto directory = args.require("dir");
   if (!directory.has_value()) return emit_error(directory.error());
-  auto report = entl::Store::inspect(std::filesystem::path(directory.value()));
+  auto report = entl::Store::inspect(to_path(directory.value()));
   if (!report.has_value()) return emit_error(report.error());
   JsonWriter json;
   json.begin_object();
@@ -1633,7 +1633,12 @@ int cmd_bench(const Args& args) {
   bool temporary = false;
   const auto explicit_dir = args.optional("dir");
   if (explicit_dir.has_value()) {
-    directory = std::filesystem::path(explicit_dir.value());
+    directory = to_path(explicit_dir.value());
+    // The run publishes and grants, which must not happen to a ledger in use.
+    const auto present = entl::Store::inspect(directory);
+    if (present.has_value() || present.error().code() != ErrorCode::kStoreNotFound) {
+      return emit_error(Error(ErrorCode::kStoreAlreadyExists, "the benchmark needs a directory without a store"));
+    }
   } else {
     std::error_code ec;
     const auto root = std::filesystem::temp_directory_path(ec);
@@ -1647,6 +1652,17 @@ int cmd_bench(const Args& args) {
     temporary = true;
   }
 
+  // Removed on every way out, after the store below is closed.
+  struct Cleanup {
+    std::filesystem::path directory;
+    ~Cleanup() {
+      if (!directory.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(directory, ec);
+      }
+    }
+  };
+  const Cleanup cleanup{temporary && !keep.value() ? directory : std::filesystem::path{}};
   entl::StoreOpenOptions options;
   options.directory = directory;
   options.create_if_missing = true;
@@ -1814,7 +1830,7 @@ int cmd_bench(const Args& args) {
       .value("single host, local NTFS directory, warm file cache; every mutating operation includes the real "
              "durable path (journal append, flush, read-back verification, dual-slot manifest publication, "
              "rollback fence advance); verification is an in-memory read of the committed state");
-  json.key("directory").value(directory.string());
+  json.key("directory").value(to_text(directory));
   json.key("temporary_directory").value(temporary);
   json.key("entitlements_after_run").value(static_cast<unsigned long long>(entitlement_count));
   json.key("commit_seq").value(static_cast<unsigned long long>(committed_seq));
@@ -1859,10 +1875,6 @@ int cmd_bench(const Args& args) {
   json.end_object();
   std::cout << json.str() << "\n";
 
-  if (temporary && !keep.value()) {
-    std::error_code ec;
-    std::filesystem::remove_all(directory, ec);
-  }
   return kExitOk;
 }
 

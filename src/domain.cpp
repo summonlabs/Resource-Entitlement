@@ -87,10 +87,19 @@ AuthoritySnapshot AuthoritySnapshot::decode(CanonicalReader& reader) {
   const auto policy_digest = reader.fixed(Sha256Digest::kSize);
   const auto envelope_digest = reader.fixed(Sha256Digest::kSize);
   const std::int64_t published = reader.i64();
-  snapshot.publisher = ActorId::decode(reader);
+  const std::string publisher = reader.text(kMaxIdentifierBytes);
   snapshot.note = reader.text(kMaxTextBytes);
   if (!reader.ok()) {
     return snapshot;
+  }
+  // The bootstrap snapshot of a new store was published by nobody.
+  if (!publisher.empty() || published != 0) {
+    auto parsed = ActorId::parse(publisher);
+    if (!parsed.has_value()) {
+      reader.fail();
+      return snapshot;
+    }
+    snapshot.publisher = parsed.value();
   }
   const auto policy = Sha256Digest::from_bytes(policy_digest);
   const auto envelope = Sha256Digest::from_bytes(envelope_digest);
@@ -388,13 +397,11 @@ LivenessView evaluate_liveness(const Entitlement& entitlement, const AuthoritySn
     view.faults.push_back(ErrorCode::kSuperseded);
   } else if (entitlement.state == EntitlementState::kSuspended) {
     view.faults.push_back(ErrorCode::kSuspended);
-  } else if (entitlement.state == EntitlementState::kExpired) {
-    view.faults.push_back(ErrorCode::kExpired);
   }
-
   if (now < entitlement.effective_from) {
     view.faults.push_back(ErrorCode::kNotYetEffective);
-  } else if (!(now < entitlement.expires_at)) {
+  }
+  if (entitlement.state == EntitlementState::kExpired || !(now < entitlement.expires_at)) {
     view.faults.push_back(ErrorCode::kExpired);
   }
 
